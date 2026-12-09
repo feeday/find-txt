@@ -1,0 +1,8 @@
+.vendor/
+build/
+dist/
+__pycache__/
+*.spec
+*.exe
+*.txt
+!requirements-build.txt
