@@ -11,13 +11,22 @@ import subprocess
 import tempfile
 import threading
 import time
+import webbrowser
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent
 BUNDLE_DIR = Path(getattr(sys, '_MEIPASS', APP_DIR))
 RG = str(BUNDLE_DIR / 'rg.exe')
-SOURCE = str(APP_DIR / 'find.txt')
+SOURCE = 'find.txt'
+PROJECT_URL = 'https://github.com/feeday/find-txt'
+ENGINE_URL = 'https://github.com/BurntSushi/ripgrep/releases'
+ENGINE_X64_URL = ENGINE_URL + '/download/16.0.0/ripgrep-16.0.0-x86_64-pc-windows-msvc.zip'
+
+
+def resolve_source(value):
+    path = Path(value.strip().strip('"')).expanduser()
+    return str(path if path.is_absolute() else APP_DIR / path)
 BLOCK = 32 * 1024 * 1024
 LIMIT = 2000
 
@@ -97,7 +106,7 @@ def filter_output(data, other):
 class SearchApp:
     def __init__(self, root):
         self.root = root
-        root.title('Dataset Search | 离线数据集极速查询')
+        root.title('FindTXT | 大文本快速查询')
         root.geometry('1120x730')
         root.minsize(770, 490)
         self.events = queue.Queue()
@@ -113,6 +122,9 @@ class SearchApp:
         self.processed = self.total = self.matches = 0
         self.src = tk.StringVar(value=SOURCE)
         self.rg = tk.StringVar(value=RG)
+        self.engine_label = tk.StringVar(value='内置 ripgrep' if getattr(sys, 'frozen', False) and os.path.isfile(RG) else 'rg.exe（同目录）')
+        if not os.path.isfile(RG):
+            self.engine_label.set('未找到 rg.exe')
         self.query = tk.StringVar()
         self.mode = tk.StringVar(value='全部关键词')
         self.enc = tk.StringVar(value='自动检测')
@@ -133,15 +145,27 @@ class SearchApp:
         style.configure('Horizontal.TProgressbar', thickness=14)
         main = ttk.Frame(self.root, padding=18)
         main.pack(fill='both', expand=True)
-        ttk.Label(main, text='数据集快速查询', style='Title.TLabel').pack(anchor='w')
-        ttk.Label(main, text='离线 TXT 路径清单 · ripgrep 搜索引擎 · 原文件只读').pack(anchor='w', pady=(3, 12))
+        header = ttk.Frame(main)
+        header.pack(fill='x')
+        ttk.Label(header, text='FindTXT', style='Title.TLabel').pack(side='left')
+        self.link(header, PROJECT_URL, PROJECT_URL).pack(side='right')
+        ttk.Label(main, text='大文本快速搜索 · 离线运行 · 原文件只读').pack(anchor='w', pady=(3, 10))
         settings = ttk.Frame(main)
         settings.pack(fill='x')
-        for label, var, row, types in [('数据清单', self.src, 0, [('TXT', '*.txt'), ('所有文件', '*.*')]), ('搜索引擎', self.rg, 1, [('程序', '*.exe'), ('所有文件', '*.*')])]:
-            ttk.Label(settings, text=label).grid(row=row, column=0, sticky='w', padx=(0, 8), pady=3)
-            ttk.Entry(settings, textvariable=var).grid(row=row, column=1, sticky='ew', pady=3)
-            ttk.Button(settings, text='浏览', command=lambda v=var, t=types: self.browse(v, t)).grid(row=row, column=2, padx=(8, 0))
+        ttk.Label(settings, text='数据清单').grid(row=0, column=0, sticky='w', padx=(0, 8), pady=3)
+        ttk.Entry(settings, textvariable=self.src).grid(row=0, column=1, sticky='ew', pady=3)
+        ttk.Button(settings, text='选择 TXT', command=lambda: self.browse(self.src, [('TXT', '*.txt'), ('所有文件', '*.*')])).grid(row=0, column=2, padx=(8, 0))
+        ttk.Label(settings, text='搜索引擎').grid(row=1, column=0, sticky='w', padx=(0, 8), pady=3)
+        engine = ttk.Frame(settings)
+        engine.grid(row=1, column=1, sticky='ew')
+        ttk.Label(engine, textvariable=self.engine_label).pack(side='left')
+        self.link(engine, ENGINE_URL, ENGINE_URL).pack(side='left', padx=(12, 0))
+        buttons = ttk.Frame(settings)
+        buttons.grid(row=1, column=2, padx=(8, 0), sticky='e')
+        ttk.Button(buttons, text='下载 x64', command=lambda: self.open_url(ENGINE_X64_URL)).pack(side='left', padx=(0, 4))
+        ttk.Button(buttons, text='更换', command=self.choose_engine).pack(side='left')
         settings.columnconfigure(1, weight=1)
+        ttk.Label(main, text='默认读取程序同目录的 find.txt，也可选择任意 TXT。').pack(anchor='w', pady=(3, 0))
         search = ttk.Frame(main)
         search.pack(fill='x', pady=(14, 4))
         self.entry = ttk.Entry(search, textvariable=self.query, font=('Microsoft YaHei UI', 15))
@@ -158,7 +182,8 @@ class SearchApp:
         ttk.Combobox(opts, textvariable=self.mode, values=['全部关键词', '完整短语', '正则表达式'], width=13, state='readonly').pack(side='left', padx=(5, 16))
         ttk.Label(opts, text='编码').pack(side='left')
         ttk.Combobox(opts, textvariable=self.enc, values=['自动检测', 'UTF-8', 'GB18030', 'UTF-16 LE', 'UTF-16 BE'], width=12, state='readonly').pack(side='left', padx=5)
-        ttk.Label(opts, text='忽略大小写 · 多关键词不限制顺序').pack(side='right')
+        ttk.Label(opts, text='忽略大小写 · 多关键词不限顺序').pack(side='right')
+        ttk.Label(main, text='示例：report    report 2025    r:report.*2025').pack(anchor='w', pady=(0, 8))
         stats = ttk.Frame(main)
         stats.pack(fill='x', pady=(0, 8))
         for i, name in enumerate(['已扫描 / 总量', '匹配行数', '扫描速度', '已耗时', '预计剩余']):
@@ -190,10 +215,30 @@ class SearchApp:
         self.export = ttk.Button(foot, text='导出全部结果 TXT', command=self.save, state='disabled')
         self.export.pack(side='right')
 
+    def open_url(self, url):
+        try:
+            if not webbrowser.open(url):
+                messagebox.showinfo('链接', url)
+        except Exception:
+            messagebox.showinfo('链接', url)
+
+    def link(self, parent, label, url):
+        widget = ttk.Label(parent, text=label, foreground='#175ba8', cursor='hand2', font=('Microsoft YaHei UI', 9, 'underline'), takefocus=True)
+        widget.bind('<Button-1>', lambda e: self.open_url(url))
+        widget.bind('<Return>', lambda e: self.open_url(url))
+        return widget
+
     def browse(self, var, types):
-        p = filedialog.askopenfilename(filetypes=types)
+        p = filedialog.askopenfilename(initialdir=str(APP_DIR), filetypes=types)
         if p:
-            var.set(p)
+            selected = Path(p)
+            var.set(selected.name if selected.parent == APP_DIR else str(selected))
+
+    def choose_engine(self):
+        p = filedialog.askopenfilename(initialdir=str(APP_DIR), title='选择 ripgrep (rg.exe)', filetypes=[('程序', '*.exe')])
+        if p:
+            self.rg.set(p)
+            self.engine_label.set(Path(p).name + '（自选）')
 
     def clear_result(self):
         if self.result_path:
@@ -207,14 +252,19 @@ class SearchApp:
         if self.running:
             return
         query = self.query.get().strip()
-        path, rg = self.src.get().strip().strip('"'), self.rg.get().strip().strip('"')
+        source = self.src.get().strip().strip('"')
+        path = resolve_source(source) if source else ''
+        rg = self.rg.get().strip().strip('"')
         mode = self.mode.get()
         if query.lower().startswith('r:'):
             mode, query = '正则表达式', query[2:].strip()
         if not query:
             return
-        if not os.path.isfile(path) or not os.path.isfile(rg):
-            messagebox.showerror('路径错误', '找不到 TXT 或 rg.exe，请检查上方路径。')
+        if not os.path.isfile(path):
+            messagebox.showerror('数据清单不存在', '请将 find.txt 放到程序同目录，或点击“选择 TXT”。')
+            return
+        if not os.path.isfile(rg):
+            messagebox.showerror('搜索引擎不存在', '请点击“下载 x64”下载 ripgrep，解压后通过“更换”选择 rg.exe。')
             return
         self.clear_result()
         self.cancel.clear()
@@ -360,7 +410,8 @@ class SearchApp:
         path = filedialog.asksaveasfilename(defaultextension='.txt', initialfile='搜索结果.txt', filetypes=[('TXT', '*.txt')])
         if not path:
             return
-        for source in (self.searched_source, self.src.get().strip().strip('"')):
+        current_source = self.src.get().strip().strip('"')
+        for source in (self.searched_source, resolve_source(current_source) if current_source else None):
             if not source:
                 continue
             same = os.path.normcase(os.path.realpath(path)) == os.path.normcase(os.path.realpath(source))
@@ -387,19 +438,20 @@ class SearchApp:
 
 
 def self_test():
+    assert Path(resolve_source('find.txt')) == APP_DIR / 'find.txt'
     if not os.path.isfile(RG):
         raise RuntimeError('Bundled rg.exe not found')
     with tempfile.TemporaryDirectory() as directory:
         sample = Path(directory) / 'sample.txt'
-        sample.write_bytes('音频/Common Voice\n图像/Common\n音频/MNW\n'.encode('utf-8'))
-        cmd, other = command(RG, '音频 Common', '全部关键词')
+        sample.write_bytes('report/2025/summary.txt\nreport/2024/summary.txt\nnotes/2025/info.txt\n'.encode('utf-8'))
+        cmd, other = command(RG, 'report 2025', '全部关键词')
         result = b''
         for data, _ in blocks(sample, 'utf-8', size=16):
             proc = subprocess.run(cmd, input=data, capture_output=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             if proc.returncode not in (0, 1):
                 raise RuntimeError(proc.stderr.decode('utf-8', 'replace'))
             result += filter_output(proc.stdout, other)
-        if result.decode('utf-8').splitlines() != ['音频/Common Voice']:
+        if result.decode('utf-8').splitlines() != ['report/2025/summary.txt']:
             raise RuntimeError('Search self-test failed')
 
 

@@ -5,8 +5,10 @@ Windows x64 离线大文本搜索工具，使用 Python Tkinter + ripgrep。单�
 ## 使用
 
 1. 打开 [Actions](https://github.com/feeday/find-txt/actions)，选择成功的 Build Windows EXE，下载 FindTXT-Windows-x64，解压得到 FindTXT.exe。
-2. 将自己的 find.txt 放在 EXE 同目录；或在界面浏览选择其他 TXT。数据文件始终外置，不会打包或上传。
+2. 将自己的 find.txt 放在 EXE 同目录；界面默认只显示 find.txt，也可点击「选择 TXT」读取任意文件。数据文件始终外置，不会打包或上传。
 3. 双击运行；输入多个空格分隔的关键词（AND，不限顺序），或选择完整短语、正则表达式模式。正则也可使用 r: 前缀。
+
+查询示例：`report`、`report 2025`（同时包含两个词）、`r:report.*2025`（正则）。界面顶部提供项目源码链接，搜索引擎栏提供 [ripgrep 官方下载地址](https://github.com/BurntSushi/ripgrep/releases) 及 Windows x64 直链。EXE 默认使用内置引擎，下载仅用于需要更换引擎时。
 
 保留真实分块进度、扫描速度、匹配行数、预计剩余时间、停止、复制、导出及编码选择。预览最多 2000 条，导出包含所有已匹配行。原始清单只读。
 
