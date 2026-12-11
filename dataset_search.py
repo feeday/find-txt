@@ -7,6 +7,7 @@ from pathlib import Path
 import queue
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -78,6 +79,77 @@ def blocks(path, enc, size=BLOCK):
                 break
 
 
+def extract_directory(root, output, cancel_event=None, progress_callback=None):
+    """Recursively export regular-file paths from a local or UNC directory."""
+    root = os.path.abspath(os.path.expandvars(os.path.expanduser(str(root).strip().strip('"'))))
+    output = os.path.abspath(os.path.expandvars(os.path.expanduser(str(output).strip().strip('"'))))
+    if not os.path.isdir(root):
+        raise NotADirectoryError(f'目录不存在或不可访问：{root}')
+
+    output_norm = os.path.normcase(output)
+    stack = [root]
+    files = dirs = errors = entries_seen = 0
+    started = time.monotonic()
+    last_report = started
+    stopped = False
+    reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+
+    with open(output, 'w', encoding='utf-8-sig', newline='\n', buffering=1024 * 1024) as out:
+        while stack:
+            if cancel_event is not None and cancel_event.is_set():
+                stopped = True
+                break
+            current = stack.pop()
+            try:
+                iterator = os.scandir(current)
+            except OSError as exc:
+                errors += 1
+                if current == root and dirs == 0:
+                    raise OSError(f'无法读取根目录：{current}\n{exc}') from exc
+                continue
+
+            with iterator:
+                dirs += 1
+                for entry in iterator:
+                    if cancel_event is not None and cancel_event.is_set():
+                        stopped = True
+                        break
+                    entries_seen += 1
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            info = entry.stat(follow_symlinks=False)
+                            if stat.S_ISLNK(info.st_mode) or (getattr(info, 'st_file_attributes', 0) & reparse_flag):
+                                continue
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            if os.path.normcase(os.path.abspath(entry.path)) != output_norm:
+                                out.write(entry.path + '\n')
+                                files += 1
+                    except OSError:
+                        errors += 1
+
+                    now = time.monotonic()
+                    if progress_callback and (entries_seen % 500 == 0 or now - last_report >= 0.5):
+                        progress_callback({
+                            'files': files, 'dirs': dirs, 'errors': errors,
+                            'entries': entries_seen, 'elapsed': now - started,
+                        })
+                        last_report = now
+                if stopped:
+                    break
+        out.flush()
+
+    elapsed = max(time.monotonic() - started, 0.001)
+    result = {
+        'files': files, 'dirs': dirs, 'errors': errors, 'entries': entries_seen,
+        'elapsed': elapsed,
+        'stopped': stopped or (cancel_event is not None and cancel_event.is_set()),
+    }
+    if progress_callback:
+        progress_callback(result)
+    return result
+
+
 def command(rg, query, mode):
     base = [rg, '--no-config', '--color', 'never', '--no-heading', '--no-filename', '--no-line-number', '--text', '--crlf', '-i']
     if mode == '正则表达式':
@@ -115,6 +187,7 @@ class SearchApp:
         self.proc = None
         self.running = False
         self.closing = False
+        self.extractor = None
         self.result_path = None
         self.searched_source = None
         self.started = 0
@@ -149,6 +222,7 @@ class SearchApp:
         header.pack(fill='x')
         ttk.Label(header, text='FindTXT', style='Title.TLabel').pack(side='left')
         self.link(header, PROJECT_URL, PROJECT_URL).pack(side='right')
+        ttk.Button(header, text='目录提取', command=self.open_extract_window).pack(side='right', padx=(0, 10))
         ttk.Label(main, text='大文本快速搜索 · 离线运行 · 原文件只读').pack(anchor='w', pady=(3, 10))
         settings = ttk.Frame(main)
         settings.pack(fill='x')
@@ -215,6 +289,17 @@ class SearchApp:
         self.export = ttk.Button(foot, text='导出全部结果 TXT', command=self.save, state='disabled')
         self.export.pack(side='right')
 
+    def open_extract_window(self):
+        if self.extractor is not None:
+            try:
+                if self.extractor.window.winfo_exists():
+                    self.extractor.window.deiconify()
+                    self.extractor.window.lift()
+                    return
+            except tk.TclError:
+                pass
+        self.extractor = DirectoryExtractWindow(self)
+
     def open_url(self, url):
         try:
             if not webbrowser.open(url):
@@ -250,6 +335,9 @@ class SearchApp:
 
     def start(self):
         if self.running:
+            return
+        if self.extractor is not None and self.extractor.running:
+            messagebox.showinfo('任务运行中', '请先停止目录提取，再开始 TXT 搜索。')
             return
         query = self.query.get().strip()
         source = self.src.get().strip().strip('"')
@@ -378,8 +466,9 @@ class SearchApp:
                         self.status.set(f'搜索完成 · {self.matches:,} 条匹配 · 预览 {min(self.matches, LIMIT):,} 条')
                     if self.closing:
                         self.clear_result()
-                        self.root.destroy()
-                        return
+                        if self.extractor is None or not self.extractor.running:
+                            self.root.destroy()
+                            return
         except queue.Empty:
             pass
         if self.running:
@@ -429,12 +518,245 @@ class SearchApp:
             messagebox.showerror('导出失败', str(e))
 
     def close(self):
-        if self.running:
+        if self.running or (self.extractor is not None and self.extractor.running):
             self.closing = True
             self.stop_search()
+            if self.extractor is not None and self.extractor.running:
+                self.extractor.stop()
         else:
             self.clear_result()
             self.root.destroy()
+
+
+class DirectoryExtractWindow:
+    def __init__(self, app):
+        self.app = app
+        self.root = app.root
+        self.window = tk.Toplevel(self.root)
+        self.window.title('FindTXT | 目录提取')
+        self.window.geometry('900x470')
+        self.window.minsize(700, 390)
+        self.events = queue.Queue()
+        self.cancel = threading.Event()
+        self.running = False
+        self.close_pending = False
+        self.files = self.dirs = self.errors = self.entries = 0
+        self.started = 0.0
+        self.directory = tk.StringVar()
+        self.output = tk.StringVar()
+        self.status = tk.StringVar(value='选择本地目录，或直接粘贴 NAS 的 UNC 网络路径。')
+        self.metrics = [tk.StringVar(value='—') for _ in range(4)]
+        self.build()
+        self.window.protocol('WM_DELETE_WINDOW', self.close)
+        self.window.after(100, self.poll)
+
+    def build(self):
+        main = ttk.Frame(self.window, padding=18)
+        main.pack(fill='both', expand=True)
+        ttk.Label(main, text='目录提取', font=('Microsoft YaHei UI', 17, 'bold')).pack(anchor='w')
+        ttk.Label(main, text='递归扫描目录及所有子目录，提取完整文件路径；支持本地磁盘和 UNC / NAS 网络共享。').pack(anchor='w', pady=(3, 14))
+
+        ttk.Label(main, text='源目录').pack(anchor='w')
+        row = ttk.Frame(main)
+        row.pack(fill='x', pady=(4, 12))
+        ttk.Entry(row, textvariable=self.directory).pack(side='left', fill='x', expand=True, ipady=5)
+        ttk.Button(row, text='选择目录', command=self.browse_directory).pack(side='left', padx=(8, 0))
+
+        ttk.Label(main, text='输出 TXT').pack(anchor='w')
+        row = ttk.Frame(main)
+        row.pack(fill='x', pady=(4, 8))
+        ttk.Entry(row, textvariable=self.output).pack(side='left', fill='x', expand=True, ipady=5)
+        ttk.Button(row, text='选择保存位置', command=self.browse_output).pack(side='left', padx=(8, 0))
+
+        ttk.Label(main, text='每个文件的完整路径，每行一条；包含隐藏文件，不跟随符号链接/目录联接点；输出 UTF-8 BOM。').pack(anchor='w', pady=(0, 14))
+
+        stats = ttk.Frame(main)
+        stats.pack(fill='x', pady=(0, 12))
+        for i, label in enumerate(['已提取文件', '已遍历目录', '扫描速度', '已用时间']):
+            panel = ttk.LabelFrame(stats, text=label, padding=(10, 8))
+            panel.grid(row=0, column=i, sticky='nsew', padx=(0, 6) if i < 3 else 0)
+            ttk.Label(panel, textvariable=self.metrics[i], font=('Microsoft YaHei UI', 16, 'bold'), foreground='#175ba8').pack(anchor='w')
+            stats.columnconfigure(i, weight=1)
+
+        self.bar = ttk.Progressbar(main, mode='indeterminate')
+        self.bar.pack(fill='x', pady=(0, 8))
+        ttk.Label(main, textvariable=self.status, wraplength=840).pack(anchor='w', pady=(0, 12))
+        buttons = ttk.Frame(main)
+        buttons.pack(fill='x')
+        self.go = ttk.Button(buttons, text='开始提取', command=self.start)
+        self.go.pack(side='left')
+        self.stop_button = ttk.Button(buttons, text='停止', command=self.stop, state='disabled')
+        self.stop_button.pack(side='left', padx=(8, 0))
+        ttk.Label(buttons, text='单次遍历，不预扫描总量，避免 NAS 被重复读取。').pack(side='right')
+
+    def browse_directory(self):
+        path = filedialog.askdirectory(parent=self.window, title='选择要提取的目录', mustexist=True)
+        if path:
+            self.directory.set(path)
+            if not self.output.get().strip():
+                name = os.path.basename(os.path.normpath(path)) or '目录'
+                self.output.set(str(APP_DIR / f'{name}_目录清单.txt'))
+
+    def browse_output(self):
+        source = self.directory.get().strip().strip('"')
+        name = (os.path.basename(os.path.normpath(source)) or '目录') + '_目录清单.txt' if source else '目录清单.txt'
+        current = self.output.get().strip().strip('"')
+        chosen = filedialog.asksaveasfilename(
+            parent=self.window, title='保存目录提取结果', defaultextension='.txt',
+            initialdir=os.path.dirname(current) if current and os.path.isdir(os.path.dirname(current)) else str(APP_DIR),
+            initialfile=os.path.basename(current) if current else name,
+            filetypes=[('TXT 文件', '*.txt'), ('所有文件', '*.*')],
+        )
+        if chosen:
+            self.output.set(chosen)
+
+    def start(self):
+        if self.running:
+            return
+        if self.app.running:
+            messagebox.showinfo('任务运行中', '请先停止 TXT 搜索，再开始目录提取。', parent=self.window)
+            return
+        source = self.directory.get().strip().strip('"')
+        source = os.path.abspath(os.path.expandvars(os.path.expanduser(source)))
+        if not source or not os.path.isdir(source):
+            messagebox.showerror('目录不可用', '请输入有效的本地目录或可访问的 UNC 网络目录。', parent=self.window)
+            return
+        output = self.output.get().strip().strip('"')
+        if not output:
+            self.browse_output()
+            output = self.output.get().strip().strip('"')
+            if not output:
+                return
+        output = os.path.abspath(os.path.expandvars(os.path.expanduser(output)))
+        if os.path.isdir(output):
+            messagebox.showerror('输出路径错误', '输出位置必须是 TXT 文件路径，而不是目录。', parent=self.window)
+            return
+        parent = os.path.dirname(output)
+        if not os.path.isdir(parent):
+            messagebox.showerror('输出目录不存在', f'输出目录不存在：{parent}', parent=self.window)
+            return
+
+        protected = [self.app.searched_source]
+        current_source = self.app.src.get().strip().strip('"')
+        if current_source:
+            protected.append(resolve_source(current_source))
+        output_norm = os.path.normcase(os.path.realpath(output))
+        for item in protected:
+            if item and output_norm == os.path.normcase(os.path.realpath(item)):
+                messagebox.showerror('禁止覆盖', '不能覆盖原始 TXT 数据清单。', parent=self.window)
+                return
+        if os.path.exists(output) and not messagebox.askyesno('确认覆盖', f'文件已存在，是否覆盖？\n{output}', parent=self.window):
+            return
+
+        self.cancel.clear()
+        self.running = True
+        self.started = time.monotonic()
+        self.files = self.dirs = self.errors = self.entries = 0
+        for value in self.metrics:
+            value.set('0')
+        self.status.set('正在连接目录并开始递归扫描…')
+        self.go.configure(state='disabled')
+        self.stop_button.configure(state='normal')
+        self.bar.configure(mode='indeterminate')
+        self.bar.start(12)
+        threading.Thread(target=self.worker, args=(source, output), daemon=True).start()
+
+    def worker(self, source, output):
+        try:
+            result = extract_directory(
+                source, output, cancel_event=self.cancel,
+                progress_callback=lambda stats: self.events.put(('progress', stats)),
+            )
+            error = None
+        except Exception as exc:
+            result, error = None, str(exc)
+        self.events.put(('done', result, output, error))
+
+    def update_metrics(self, elapsed=None):
+        elapsed = max(elapsed if elapsed is not None else time.monotonic() - self.started, 0.001)
+        rate = self.entries / elapsed
+        self.metrics[0].set(f'{self.files:,}')
+        self.metrics[1].set(f'{self.dirs:,}')
+        self.metrics[2].set(f'{rate:,.0f} 项/秒')
+        self.metrics[3].set(f'{elapsed:.1f} 秒')
+
+    def stop(self):
+        if self.running:
+            self.cancel.set()
+            self.status.set('正在停止；当前目录处理完毕后会保留已提取的部分结果…')
+            self.stop_button.configure(state='disabled')
+
+    def poll(self):
+        try:
+            for _ in range(100):
+                event = self.events.get_nowait()
+                if event[0] == 'progress':
+                    stats = event[1]
+                    self.files, self.dirs = stats['files'], stats['dirs']
+                    self.errors, self.entries = stats['errors'], stats['entries']
+                    self.update_metrics(stats.get('elapsed'))
+                    self.status.set(
+                        f"扫描中 · 已提取 {self.files:,} 个文件 · 已遍历 {self.dirs:,} 个目录"
+                        f" · {self.entries:,} 项 · 跳过错误 {self.errors:,}"
+                    )
+                elif event[0] == 'done':
+                    _, result, output, error = event
+                    self.running = False
+                    self.bar.stop()
+                    self.bar.configure(mode='determinate', maximum=100)
+                    self.go.configure(state='normal')
+                    self.stop_button.configure(state='disabled')
+                    if result:
+                        self.files, self.dirs = result['files'], result['dirs']
+                        self.errors, self.entries = result['errors'], result['entries']
+                        self.update_metrics(result['elapsed'])
+                        if result['stopped']:
+                            self.status.set(f'已停止 · {self.files:,} 个文件 · 部分结果已保存：{output}')
+                        else:
+                            self.bar['value'] = 100
+                            self.status.set(
+                                f'提取完成 · {self.files:,} 个文件 · {self.dirs:,} 个目录'
+                                f' · 跳过错误 {self.errors:,} · 已保存：{output}'
+                            )
+                    else:
+                        self.bar['value'] = 0
+                        self.status.set(f'提取失败；输出文件可能保留部分结果：{output}')
+                    if error and not self.app.closing and not self.close_pending:
+                        messagebox.showerror('目录提取失败', error, parent=self.window)
+                    if self.close_pending:
+                        self.destroy_window()
+                        if self.app.closing and not self.app.running:
+                            self.app.clear_result()
+                            self.app.root.destroy()
+                        return
+                    if self.app.closing and not self.app.running:
+                        self.app.clear_result()
+                        self.app.root.destroy()
+                        return
+        except queue.Empty:
+            pass
+        try:
+            if self.window.winfo_exists():
+                self.window.after(100, self.poll)
+        except tk.TclError:
+            pass
+
+    def destroy_window(self):
+        try:
+            if self.window.winfo_exists():
+                self.window.destroy()
+        except tk.TclError:
+            pass
+        if self.app.extractor is self:
+            self.app.extractor = None
+
+    def close(self):
+        if self.running:
+            if messagebox.askyesno('停止目录提取', '目录正在扫描，是否停止并关闭窗口？', parent=self.window):
+                self.close_pending = True
+                self.stop()
+            return
+        self.destroy_window()
 
 
 def self_test():
@@ -453,6 +775,18 @@ def self_test():
             result += filter_output(proc.stdout, other)
         if result.decode('utf-8').splitlines() != ['report/2025/summary.txt']:
             raise RuntimeError('Search self-test failed')
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / 'Voxceleb'
+        nested = source / 'speaker_001'
+        nested.mkdir(parents=True)
+        (source / 'README.txt').write_text('dataset', encoding='utf-8')
+        (nested / 'audio.wav').write_bytes(b'wave')
+        output = Path(directory) / 'Voxceleb_目录清单.txt'
+        stats = extract_directory(str(source), str(output))
+        lines = output.read_text(encoding='utf-8-sig').splitlines()
+        expected = {str(source / 'README.txt'), str(nested / 'audio.wav')}
+        if set(lines) != expected or stats['files'] != 2 or stats['dirs'] != 2 or stats['stopped']:
+            raise RuntimeError('Directory extraction self-test failed')
 
 
 if __name__ == '__main__':
