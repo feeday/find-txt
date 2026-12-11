@@ -81,7 +81,10 @@ def blocks(path, enc, size=BLOCK):
 
 def extract_directory(root, output, cancel_event=None, progress_callback=None):
     """Recursively export regular-file paths from a local or UNC directory."""
-    root = os.path.abspath(os.path.expandvars(os.path.expanduser(str(root).strip().strip('"'))))
+    raw_root = str(root).strip().strip('"')
+    if not raw_root:
+        raise ValueError('请先选择或输入要提取的目录。')
+    root = os.path.abspath(os.path.expandvars(os.path.expanduser(raw_root)))
     output = os.path.abspath(os.path.expandvars(os.path.expanduser(str(output).strip().strip('"'))))
     if not os.path.isdir(root):
         raise NotADirectoryError(f'目录不存在或不可访问：{root}')
@@ -616,9 +619,12 @@ class DirectoryExtractWindow:
         if self.app.running:
             messagebox.showinfo('任务运行中', '请先停止 TXT 搜索，再开始目录提取。', parent=self.window)
             return
-        source = self.directory.get().strip().strip('"')
-        source = os.path.abspath(os.path.expandvars(os.path.expanduser(source)))
-        if not source or not os.path.isdir(source):
+        raw_source = self.directory.get().strip().strip('"')
+        if not raw_source:
+            messagebox.showerror('目录不可用', '请先输入或选择要提取的目录。', parent=self.window)
+            return
+        source = os.path.abspath(os.path.expandvars(os.path.expanduser(raw_source)))
+        if not os.path.isdir(source):
             messagebox.showerror('目录不可用', '请输入有效的本地目录或可访问的 UNC 网络目录。', parent=self.window)
             return
         output = self.output.get().strip().strip('"')
